@@ -192,12 +192,43 @@ def _prepare_environment() -> tuple[Path, bool]:
 
 
 def _run_migrations() -> None:
+    """Run the packaged migration graph from explicit, canonical resource paths.
+
+    Alembic's %(here)s / sys.path based discovery is unreliable in a frozen onedir
+    executable: PyInstaller may expose the executable itself as a candidate script
+    location, and version_locations can consequently resolve differently from source
+    runs. Pin both migration roots to the extracted package directory and reject an
+    incomplete/ambiguous graph before touching the user's database.
+    """
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
 
-    ini_path = resource_path("alembic.ini")
+    ini_path = resource_path("alembic.ini").resolve()
+    core_versions = (resource_path("alembic/versions")).resolve()
+    plugin_versions = (
+        resource_path("app/builtin_plugins/audit_export_archive/migrations")
+    ).resolve()
+    script_root = resource_path("alembic").resolve()
+    required_paths = (ini_path, script_root, core_versions, plugin_versions)
+    missing = [str(path) for path in required_paths if not path.exists()]
+    if missing:
+        raise RuntimeError(
+            "桌面安装包缺少数据库迁移资源：" + "; ".join(missing)
+        )
+
     config = Config(str(ini_path))
-    config.set_main_option("script_location", str(resource_path("alembic")))
+    config.set_main_option("script_location", str(script_root))
+    # Do not inherit version_locations from alembic.ini in a frozen build. An explicit,
+    # de-duplicated list prevents the executable/ini path being scanned as a revision.
+    version_paths = list(dict.fromkeys((str(core_versions), str(plugin_versions))))
+    config.set_main_option("version_locations", " ".join(version_paths))
+    config.set_main_option("recursive_version_locations", "false")
+
+    script = ScriptDirectory.from_config(config)
+    revisions = list(script.walk_revisions())
+    if not revisions:
+        raise RuntimeError("安装包中没有发现任何 Alembic 数据库迁移")
     command.upgrade(config, "head")
 
 
@@ -245,6 +276,14 @@ def _self_check(data_dir: Path) -> int:
         for path in missing:
             print(f"  - {path}")
         return 2
+    # 关键验收：在 CI 的隔离用户目录中，将随包种子数据库真实迁移到 head。
+    # 仅检查迁移文件存在或导入 app.main 不足以发现缺失的 revision/down_revision。
+    try:
+        _run_migrations()
+    except Exception as exc:
+        print(f"Z-Torque package migration check failed: {type(exc).__name__}: {exc}")
+        return 2
+
     from app.main import app  # noqa: F401
     from app.builtin_plugins.knowledge.embeddings import (
         EmbeddingClient, EmbeddingError, local_model_assets_available, local_model_cache_dir,
